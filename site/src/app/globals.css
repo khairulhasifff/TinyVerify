@@ -1,0 +1,45 @@
+@import "tailwindcss";
+
+:root {
+  --paper: #f4f6f7;
+  --panel: #ffffff;
+  --ink: #0e1726;
+  --slate: #556070;
+  --rule: #d9dee3;
+  --id-blue: #1f4fa3;
+  --pass: #1c7c54;
+  --fail: #b42318;
+}
+
+@theme inline {
+  --color-paper: var(--paper);
+  --color-panel: var(--panel);
+  --color-ink: var(--ink);
+  --color-slate: var(--slate);
+  --color-rule: var(--rule);
+  --color-id-blue: var(--id-blue);
+  --color-pass: var(--pass);
+  --color-fail: var(--fail);
+  --font-sans: var(--font-text);
+  --font-mono: var(--font-code);
+}
+
+body {
+  background: var(--paper);
+  color: var(--ink);
+}
+
+h1, h2, h3 {
+  letter-spacing: -0.02em;
+  text-wrap: balance;
+}
+
+p { text-wrap: pretty; }
+
+/* Show C++ operators as typed (no != → ≠ ligatures). */
+code, pre { font-variant-ligatures: none; }
+
+:focus-visible {
+  outline: 2px solid var(--id-blue);
+  outline-offset: 2px;
+}

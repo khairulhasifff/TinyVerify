@@ -131,8 +131,12 @@
   * image_path:
   *     Path to the input image on disk.
   *
+  * output_dir:
+  *     Folder where debug images are written (default: output/).
+  *     An empty path skips debug images.
+  *
   * debug_prefix:
-  *     Prefix used when saving debug images to output/.
+  *     Prefix used when saving debug images to output_dir.
   *     Example:
   *     - person_a_detected_face.jpg
   *     - person_a_cropped_face.jpg
@@ -162,6 +166,7 @@
   */
 std::vector<float> process_image_to_embedding(
     const std::string& image_path,
+    const std::filesystem::path& output_dir,
     const std::string& debug_prefix,
     const std::string& display_label,
     FaceDetector& detector,
@@ -255,19 +260,22 @@ std::vector<float> process_image_to_embedding(
      * This keeps the inference input clean.
      * ========================================================================
      */
-    cv::Mat debug_image = input_image.clone();
-
-    cv::rectangle(
-        debug_image,
-        face_box,
-        cv::Scalar(0, 255, 0),
-        2
-    );
-
     std::string detected_output =
-        "output/" + debug_prefix + "_detected_face.jpg";
+        (output_dir / (debug_prefix + "_detected_face.jpg")).generic_string();
 
-    cv::imwrite(detected_output, debug_image);
+    const bool save_debug = !output_dir.empty();
+    if (save_debug) {
+        cv::Mat debug_image = input_image.clone();
+
+        cv::rectangle(
+            debug_image,
+            face_box,
+            cv::Scalar(0, 255, 0),
+            2
+        );
+
+        cv::imwrite(detected_output, debug_image);
+    }
 
     /**
      * ========================================================================
@@ -284,9 +292,11 @@ std::vector<float> process_image_to_embedding(
         detector.crop_face(input_image, face_box);
 
     std::string cropped_output =
-        "output/" + debug_prefix + "_cropped_face.jpg";
+        (output_dir / (debug_prefix + "_cropped_face.jpg")).generic_string();
 
-    cv::imwrite(cropped_output, cropped_face);
+    if (save_debug) {
+        cv::imwrite(cropped_output, cropped_face);
+    }
 
     /**
      * ========================================================================
@@ -306,13 +316,15 @@ std::vector<float> process_image_to_embedding(
         << ", height=" << face_box.height
         << std::endl;
 
-    std::cout << "Saved debug image: "
-        << detected_output
-        << std::endl;
+    if (save_debug) {
+        std::cout << "Saved debug image: "
+            << detected_output
+            << std::endl;
 
-    std::cout << "Saved cropped face: "
-        << cropped_output
-        << std::endl;
+        std::cout << "Saved cropped face: "
+            << cropped_output
+            << std::endl;
+    }
 
     /**
      * ========================================================================
@@ -539,39 +551,193 @@ bool validate_preprocessing_color_layout(ImagePreprocessor& preprocessor)
 
 
 /**
+ * Runs one A/B comparison with already-loaded components and prints the
+ * [Comparison] block. Returns false when either image yields no embedding.
+ * Shared by the one-shot CLI and --serve mode.
+ */
+bool compare_pair(
+    const std::string& image_a_path,
+    const std::string& image_b_path,
+    const std::filesystem::path& output_dir,
+    FaceDetector& detector,
+    ImagePreprocessor& preprocessor,
+    FaceVerifier& verifier
+) {
+    constexpr const char* image_a_debug_prefix = "person_a";
+    constexpr const char* image_b_debug_prefix = "person_b";
+    constexpr const char* image_a_label = "Image A";
+    constexpr const char* image_b_label = "Image B";
+
+    // cv::imwrite does not create folders. An empty output_dir skips debug images.
+    if (!output_dir.empty()) {
+        std::filesystem::create_directories(output_dir);
+    }
+
+    /**
+     * ========================================================================
+     * STAGE 6 — GENERATE EMBEDDING A
+     * ========================================================================
+     *
+     * Input:
+     * image_a_path, as passed in (data/person_a.jpg is only main()'s default)
+     *
+     * Output:
+     * embedding_a
+     *
+     * This should be a real 512-dimensional ArcFace embedding.
+     * ========================================================================
+     */
+    std::vector<float> embedding_a =
+        process_image_to_embedding(
+            image_a_path,
+            output_dir,
+            image_a_debug_prefix,
+            image_a_label,
+            detector,
+            preprocessor,
+            verifier
+        );
+
+    if (embedding_a.empty()) {
+        std::cerr << "[SYSTEM-ERROR] Failed to generate embedding A." << std::endl;
+        return false;
+    }
+
+    /**
+     * ========================================================================
+     * STAGE 7 — GENERATE EMBEDDING B
+     * ========================================================================
+     *
+     * Input:
+     * image_b_path, as passed in (data/person_b.jpg is only main()'s default)
+     *
+     * Output:
+     * embedding_b
+     *
+     * This should also be a real 512-dimensional ArcFace embedding.
+     * ========================================================================
+     */
+    std::vector<float> embedding_b =
+        process_image_to_embedding(
+            image_b_path,
+            output_dir,
+            image_b_debug_prefix,
+            image_b_label,
+            detector,
+            preprocessor,
+            verifier
+        );
+
+    if (embedding_b.empty()) {
+        std::cerr << "[SYSTEM-ERROR] Failed to generate embedding B." << std::endl;
+        return false;
+    }
+
+    /**
+     * ========================================================================
+     * STAGE 8 — TWO-IMAGE VERIFICATION DECISION
+     * ========================================================================
+     *
+     * Framework:
+     * TinyVerify FaceVerifier verification layer
+     *
+     * This delegates two-image verification to FaceVerifier:
+     *
+     * embedding_a
+     *     ↓
+     * embedding_b
+     *     ↓
+     * FaceVerifier::verify_pair(...)
+     *     ↓
+     * VerificationResult
+     *
+     * Expected behavior:
+     *
+     * - Same or very similar face images should produce a higher score.
+     * - Different identities should usually produce a lower score.
+     *
+     * Important:
+     * 
+     * This stage now applies a temporary, uncalibrated threshold to convert
+     * the cosine similarity score into a basic SAME / DIFFERENT identity result.
+     *
+     * This is still not a production-grade verification decision because the
+     * threshold has not been calibrated with a real evaluation dataset.
+     * ========================================================================
+     */
+    std::cout << std::endl;
+    std::cout << "[Comparison]" << std::endl;
+
+    /**
+     * FaceVerifier now owns the verification decision workflow.
+     *
+     * main.cpp no longer directly applies:
+     *
+     * similarity >= verification_threshold
+     *
+     * Instead, main.cpp asks FaceVerifier to verify the pair and then prints the
+     * structured VerificationResult.
+     */
+    VerificationResult result =
+        verifier.verify_pair(embedding_a, embedding_b);
+
+    std::cout << "Two-image cosine similarity: "
+        << result.similarity
+        << std::endl;
+
+    std::cout << "Verification threshold: "
+        << result.threshold
+        << std::endl;
+
+    std::cout << "Verification result: "
+        << (result.is_same_identity ? "SAME identity" : "DIFFERENT identity")
+        << std::endl;
+
+    return true;
+}
+
+/**
  * ============================================================================
  * FUNCTION: main
  * ============================================================================
  *
  * Responsibility:
  *
- * Run the current TinyVerify two-image verification experiment.
+ * Read the command line, load the detector, preprocessor and verifier once,
+ * then hand each image pair to compare_pair().
  *
- * Current Test:
+ * Ways To Run:
  *
- * data/person_a.jpg
+ * TinyVerify
+ *     Compares the bundled pair data/person_a.jpg and data/person_b.jpg.
+ *
+ * TinyVerify image_a image_b [output_dir]
+ *     Compares the two given images. Debug images go to output_dir
+ *     (default: output/, also used for the bundled pair).
+ *
+ * TinyVerify --serve
+ *     Keeps the model loaded and compares one pair per stdin line. A request
+ *     without an output_dir saves no debug images.
+ *
+ * Anything else prints the usage line and returns 2.
+ *
+ * Flow For Each Pair:
+ *
+ * image A
  *     ↓
  * embedding A
  *
- * data/person_b.jpg
+ * image B
  *     ↓
  * embedding B
  *
  * embedding A + embedding B
  *     ↓
- * cosine similarity score
+ * FaceVerifier::verify_pair(...)
+ *     ↓
+ * VerificationResult
  *
  * Important:
- *
- * This stage applies a temporary verification threshold through
- * FaceVerifier::verify_pair().
- *
- * The current purpose is only to prove that TinyVerify can:
- *
- * 1. Load two separate images.
- * 2. Detect a face in each image.
- * 3. Generate one real ArcFace embedding for each image.
- * 4. Compute cosine similarity between the two embeddings.
  *
  * Threshold-based same/different identity decisions are currently handled
  * through FaceVerifier::verify_pair() using a temporary threshold.
@@ -581,7 +747,18 @@ bool validate_preprocessing_color_layout(ImagePreprocessor& preprocessor)
 // Function-try-block: ONNX Runtime, OpenCV and FaceVerifier report failures
 // (missing model, bad tensor size, missing cascade) by throwing. Catch them
 // here so the user sees the reason instead of an unexplained abort.
-int main() try {
+int main(int argc, char* argv[]) try {
+
+    // Usage: TinyVerify [image_a image_b [output_dir]] | --serve. No arguments runs the bundled demo pair.
+    const bool serve = argc == 2 && std::string(argv[1]) == "--serve";
+    if (!serve && argc != 1 && argc != 3 && argc != 4) {
+        std::cerr << "Usage: TinyVerify [image_a image_b [output_dir]] | --serve" << std::endl;
+        return 2;
+    }
+
+    const std::string image_a_path = argc >= 3 ? argv[1] : "data/person_a.jpg";
+    const std::string image_b_path = argc >= 3 ? argv[2] : "data/person_b.jpg";
+    const std::filesystem::path output_dir = argc == 4 ? argv[3] : "output";
 
     /**
      * ========================================================================
@@ -598,9 +775,6 @@ int main() try {
     cv::utils::logging::setLogLevel(
         cv::utils::logging::LOG_LEVEL_ERROR
     );
-
-    // cv::imwrite does not create folders, so debug images were silently dropped.
-    std::filesystem::create_directories("output");
 
     std::cout << "TinyVerify initialized successfully" << std::endl;
     std::cout << "-----------------------------------" << std::endl;
@@ -653,16 +827,14 @@ int main() try {
      *
      * Future Direction:
      *
-     * These constants can later be replaced by:
-     * - command-line arguments
+     * The remaining constants can later be replaced by:
      * - config files
      * - batch evaluation inputs
-     * - API request parameters
      *
      * Current State:
      *
-     * Values are hardcoded intentionally because TinyVerify is still a focused
-     * learning project and local demo pipeline.
+     * The two image paths and the debug output folder come from the command
+     * line (see the top of main). Asset paths stay hardcoded.
      * ========================================================================
      */
 
@@ -671,15 +843,6 @@ int main() try {
 
     constexpr const char* arcface_model_path =
         "models/arcface_buffalo_1.onnx";
-
-    constexpr const char* image_a_path = "data/person_a.jpg";
-    constexpr const char* image_b_path = "data/person_b.jpg";
-
-    constexpr const char* image_a_debug_prefix = "person_a";
-    constexpr const char* image_b_debug_prefix = "person_b";
-
-    constexpr const char* image_a_label = "Image A";
-    constexpr const char* image_b_label = "Image B";
 
     /**
      * ========================================================================
@@ -781,123 +944,37 @@ int main() try {
         arcface_model_path
     );
 
-    /**
-     * ========================================================================
-     * STAGE 6 — GENERATE EMBEDDING A
-     * ========================================================================
-     *
-     * Input:
-     * data/person_a.jpg
-     *
-     * Output:
-     * embedding_a
-     *
-     * This should be a real 512-dimensional ArcFace embedding.
-     * ========================================================================
-     */
-    std::vector<float> embedding_a =
-        process_image_to_embedding(
-            image_a_path,
-            image_a_debug_prefix,
-            image_a_label,
-            detector,
-            preprocessor,
-            verifier
-        );
-
-    if (embedding_a.empty()) {
-        std::cerr << "[SYSTEM-ERROR] Failed to generate embedding A." << std::endl;
-        return -1;
+    if (serve) {
+        // Keep-loaded mode: one request per stdin line, "image_a<TAB>image_b[<TAB>output_dir]".
+        // Errors go to stdout too, so each answer is one ordered block ending in <<END>>.
+        std::cerr.rdbuf(std::cout.rdbuf());
+        std::cout << "READY" << std::endl;
+        std::string line;
+        while (std::getline(std::cin, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            const size_t t1 = line.find('\t');
+            if (t1 == std::string::npos) {
+                std::cerr << "[SYSTEM-ERROR] Bad request: expected image_a<TAB>image_b" << std::endl;
+            } else {
+                const size_t t2 = line.find('\t', t1 + 1);
+                const std::string a = line.substr(0, t1);
+                const std::string b = line.substr(t1 + 1, t2 == std::string::npos ? std::string::npos : t2 - t1 - 1);
+                const std::filesystem::path out =
+                    t2 == std::string::npos ? std::filesystem::path() : std::filesystem::path(line.substr(t2 + 1));
+                try {
+                    compare_pair(a, b, out, detector, preprocessor, verifier);
+                } catch (const std::exception& e) {
+                    std::cerr << "[SYSTEM-ERROR] " << e.what() << std::endl;
+                }
+            }
+            std::cout << "<<END>>" << std::endl;
+        }
+        return 0;
     }
 
-    /**
-     * ========================================================================
-     * STAGE 7 — GENERATE EMBEDDING B
-     * ========================================================================
-     *
-     * Input:
-     * data/person_b.jpg
-     *
-     * Output:
-     * embedding_b
-     *
-     * This should also be a real 512-dimensional ArcFace embedding.
-     * ========================================================================
-     */
-    std::vector<float> embedding_b =
-        process_image_to_embedding(
-            image_b_path,
-            image_b_debug_prefix,
-            image_b_label,
-            detector,
-            preprocessor,
-            verifier
-        );
-
-    if (embedding_b.empty()) {
-        std::cerr << "[SYSTEM-ERROR] Failed to generate embedding B." << std::endl;
+    if (!compare_pair(image_a_path, image_b_path, output_dir, detector, preprocessor, verifier)) {
         return -1;
     }
-
-    /**
-     * ========================================================================
-     * STAGE 8 — TWO-IMAGE VERIFICATION DECISION
-     * ========================================================================
-     *
-     * Framework:
-     * TinyVerify FaceVerifier verification layer
-     *
-     * This delegates two-image verification to FaceVerifier:
-     *
-     * embedding_a
-     *     ↓
-     * embedding_b
-     *     ↓
-     * FaceVerifier::verify_pair(...)
-     *     ↓
-     * VerificationResult
-     *
-     * Expected behavior:
-     *
-     * - Same or very similar face images should produce a higher score.
-     * - Different identities should usually produce a lower score.
-     *
-     * Important:
-     * 
-     * This stage now applies a temporary, uncalibrated threshold to convert
-     * the cosine similarity score into a basic SAME / DIFFERENT identity result.
-     *
-     * This is still not a production-grade verification decision because the
-     * threshold has not been calibrated with a real evaluation dataset.
-     * ========================================================================
-     */
-    std::cout << std::endl;
-    std::cout << "[Comparison]" << std::endl;
-
-    /**
-     * FaceVerifier now owns the verification decision workflow.
-     *
-     * main.cpp no longer directly applies:
-     *
-     * similarity >= verification_threshold
-     *
-     * Instead, main.cpp asks FaceVerifier to verify the pair and then prints the
-     * structured VerificationResult.
-     */
-    VerificationResult result =
-        verifier.verify_pair(embedding_a, embedding_b);
-
-    std::cout << "Two-image cosine similarity: "
-        << result.similarity
-        << std::endl;
-
-    std::cout << "Verification threshold: "
-        << result.threshold
-        << std::endl;
-
-    std::cout << "Verification result: "
-        << (result.is_same_identity ? "SAME identity" : "DIFFERENT identity")
-        << std::endl;
 
     std::cout << "Program exited successfully with code 0." << std::endl;
 
