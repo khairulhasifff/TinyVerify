@@ -368,6 +368,20 @@ TinyVerify currently integrates:
 - CMake 3.10+
 - OpenCV 4.x
 
+### Usage
+
+```text
+TinyVerify.exe                                  # bundled pair: data/person_a.jpg, data/person_b.jpg
+TinyVerify.exe image_a image_b [output_dir]     # your own pair; debug images go to output_dir (default output/)
+TinyVerify.exe --serve                          # keep the model loaded; one "image_a<TAB>image_b[<TAB>output_dir]" per stdin line
+```
+
+`--serve` prints `READY` once loaded, then answers each line with the usual log followed by `<<END>>`.
+Without an output_dir it skips debug images. A warm Release build answers in about 0.6–0.9 s per pair,
+against about 2.3 s for a one-shot Release run and about 5 s for Debug (1600 px photos).
+
+Run it from the build folder so `data/` and `models/` resolve. The demo website in `site/` wraps this binary.
+
 ---
 
 ## Learning Goals
@@ -389,7 +403,6 @@ Planned future improvements include:
 - Calibrate the `FaceVerifier::verify_pair()` threshold using more same-person and different-person image pairs
 - pybind11 Python bindings
 - Benchmarking against Python implementations
-- Lightweight web-based demonstration interface
 
 ---
 
