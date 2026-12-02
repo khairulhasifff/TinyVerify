@@ -47,23 +47,36 @@ export async function POST(req: Request) {
   }
 }
 
+// formData() runs JavaScript per part and per header byte, so thousands of parts or a huge header block freeze the site.
+// The page sends 3 delimiters (two photos and the end) and short headers.
+function slowToParse(body: Buffer, boundary: string) {
+  const delimiter = `--${boundary}`;
+  let count = 0;
+  for (let at = body.indexOf(delimiter); at >= 0; at = body.indexOf(delimiter, at + 1)) {
+    if (++count > 8) return true;
+    // The parser never reads headers past the first blank line.
+    if (at + 4096 < body.length && !body.subarray(at, at + 4096).includes("\r\n\r\n")) return true;
+  }
+  return false;
+}
+
 async function check(req: Request) {
   let form: FormData;
   try {
     // A chunked body has no Content-Length, so count the bytes as they arrive too.
     const reader = req.body!.getReader(); // no body: throws, answered with the 400 below
     const receive = async () => {
-      const chunks: BlobPart[] = [];
+      const chunks: Uint8Array[] = [];
       let size = 0;
       for (;;) {
         const { done, value } = await reader.read();
-        if (done) return new Blob(chunks);
+        if (done) return Buffer.concat(chunks);
         size += value.byteLength;
         if (size > MAX_BODY) return null;
         chunks.push(value);
       }
     };
-    const body = await new Promise<Blob | null | "late">((resolve, reject) => {
+    const body = await new Promise<Buffer<ArrayBuffer> | null | "late">((resolve, reject) => {
       const timer = setTimeout(() => resolve("late"), RECEIVE_MS);
       receive().then(resolve, reject).finally(() => clearTimeout(timer));
     });
@@ -76,7 +89,11 @@ async function check(req: Request) {
       after(() => reader.cancel()); // cancelling closes the connection, so let the answer out first
       return bad(413, TOO_LARGE);
     }
-    const headers = { "Content-Type": req.headers.get("content-type") ?? "" };
+    const type = req.headers.get("content-type") ?? "";
+    const boundary = /;\s*boundary="?([\w'-]{1,70})"?\s*(?:;|$)/i.exec(type)?.[1];
+    if (!boundary || slowToParse(body, boundary)) return bad(400, NOT_A_FORM);
+    // A rebuilt header, not the visitor's: the parser must use the same boundary that was just checked.
+    const headers = { "Content-Type": `multipart/form-data; boundary=${boundary}` };
     form = await new Response(body, { headers }).formData();
   } catch {
     return bad(400, NOT_A_FORM);
